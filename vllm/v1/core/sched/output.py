@@ -205,6 +205,13 @@ class IterationDetails:
     num_encoder_output_tokens: int = 0
     # Only with --enable-logging-iteration-details.
     scheduled_workload: ScheduledWorkload | None = None
+    # Stamped by EngineCore after scheduling, only with
+    # --enable-logging-iteration-details: when the batch was scheduled
+    # (time.monotonic()) and, with data parallelism, its lockstep position
+    # (see SchedulerIterationDetails).
+    scheduled_at: float | None = None
+    current_wave: int | None = None
+    step_counter: int | None = None
 
     # Temporary aliases for existing EngineCore and worker profiler consumers.
     @property

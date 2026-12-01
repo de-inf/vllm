@@ -81,6 +81,8 @@ class _TimedIteration:
             num_encoder_output_tokens=details.num_encoder_output_tokens,
             is_dummy=self.is_dummy,
             scheduled_workload=details.scheduled_workload,
+            current_wave=details.current_wave,
+            step_counter=details.step_counter,
         )
 
 

@@ -154,3 +154,91 @@ def test_dummy_batch_publishes_nothing_without_gpu_timings_or_stats(records, sta
     EngineCoreProc.execute_dummy_batch(engine)
 
     assert engine.output_queue.empty()
+
+
+def make_scheduler_output(tokens: int = 11) -> SimpleNamespace:
+    return SimpleNamespace(
+        total_num_scheduled_tokens=tokens, iteration_details=IterationDetails(1, 8)
+    )
+
+
+def record_wall_time_ms(engine, scheduler_output) -> float | None:
+    record = EngineCore._untimed_iteration_details(engine, scheduler_output)
+    assert record is not None
+    return record.wall_time_ms
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("vllm.v1.engine.core.time.monotonic", lambda: now[0])
+    return now
+
+
+def test_dp_iteration_records_carry_the_lockstep_position(clock):
+    engine = make_fake_engine()
+    engine.current_wave, engine.step_counter = 1, 4
+    scheduler_output = make_scheduler_output()
+
+    EngineCore._stamp_iteration_schedule(engine, scheduler_output)
+    record = EngineCore._untimed_iteration_details(engine, scheduler_output)
+    dummy = EngineCore._untimed_iteration_details(engine, None)
+
+    assert record is not None and dummy is not None
+    assert (record.current_wave, record.step_counter) == (1, 4)
+    assert dummy.is_dummy and (dummy.current_wave, dummy.step_counter) == (1, 4)
+
+
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_no_lockstep_position_without_data_parallel_or_log_stats(collect_stats):
+    engine = make_fake_engine(collect_stats=collect_stats)
+    if not collect_stats:
+        engine.current_wave, engine.step_counter = 1, 4
+    scheduler_output = make_scheduler_output()
+
+    EngineCore._stamp_iteration_schedule(engine, scheduler_output)
+
+    details = scheduler_output.iteration_details
+    assert details.step_counter is None and details.current_wave is None
+    assert (details.scheduled_at is not None) == collect_stats
+
+
+def test_wall_time_runs_from_the_previous_completion(clock):
+    engine = make_fake_engine()
+    first, second = make_scheduler_output(), make_scheduler_output()
+    EngineCore._stamp_iteration_schedule(engine, first)
+    clock[0] += 0.1
+    # Scheduled before the first pass completes (async scheduling).
+    EngineCore._stamp_iteration_schedule(engine, second)
+    clock[0] += 0.4
+
+    # First pass after idle: timed from its scheduling.
+    assert record_wall_time_ms(engine, first) == pytest.approx(500.0)
+    clock[0] += 0.02
+    assert record_wall_time_ms(engine, second) == pytest.approx(20.0)
+
+
+def test_wall_time_restarts_at_scheduling_after_idle(clock):
+    engine = make_fake_engine()
+    first, second = make_scheduler_output(), make_scheduler_output()
+    EngineCore._stamp_iteration_schedule(engine, first)
+    clock[0] += 0.01
+    EngineCore._untimed_iteration_details(engine, first)
+    engine._iteration_prev_end = None  # what EngineCore does when it goes idle
+    clock[0] += 30.0
+    EngineCore._stamp_iteration_schedule(engine, second)
+    clock[0] += 0.05
+
+    assert record_wall_time_ms(engine, second) == pytest.approx(50.0)
+
+
+def test_zero_token_pass_ends_the_wall_interval_without_a_record(clock):
+    engine = make_fake_engine()
+    empty, real = make_scheduler_output(tokens=0), make_scheduler_output()
+    EngineCore._stamp_iteration_schedule(engine, empty)
+    clock[0] += 0.2
+
+    assert EngineCore._untimed_iteration_details(engine, empty) is None
+
+    clock[0] += 0.03
+    assert record_wall_time_ms(engine, real) == pytest.approx(30.0)

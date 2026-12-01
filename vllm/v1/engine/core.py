@@ -638,6 +638,15 @@ class EngineCore:
         )
         if not self.collect_stats or not enable_details:
             return None
+        # Every finished pass, recorded or not, ends the previous wall interval;
+        # after idle, the interval starts when the pass was scheduled.
+        now = time.monotonic()
+        prev_end = getattr(self, "_iteration_prev_end", None)
+        self._iteration_prev_end: float | None = now
+        if prev_end is None and scheduler_output is not None:
+            details = scheduler_output.iteration_details
+            prev_end = details.scheduled_at if details is not None else None
+        wall_time_ms = None if prev_end is None else (now - prev_end) * 1000
         # 0-token step: DPEngineCoreProc logs the dummy batch it runs instead
         # (avoids double-log).
         if (
@@ -656,6 +665,8 @@ class EngineCore:
                 num_generation_requests=0,
                 num_generation_tokens=0,
                 is_dummy=True,
+                current_wave=getattr(self, "current_wave", None),
+                step_counter=getattr(self, "step_counter", None),
             )
         else:
             details = scheduler_output.iteration_details
@@ -669,9 +680,28 @@ class EngineCore:
                 num_encoder_inputs=details.num_encoder_inputs,
                 num_encoder_output_tokens=details.num_encoder_output_tokens,
                 scheduled_workload=details.scheduled_workload,
+                current_wave=details.current_wave,
+                step_counter=details.step_counter,
+                wall_time_ms=wall_time_ms,
             )
         self._iteration_index = iteration_index + 1
         return iteration_details
+
+    def _stamp_iteration_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        """Record when an iteration was scheduled and, with data parallelism,
+        its lockstep position (only with --enable-logging-iteration-details)."""
+        details = scheduler_output.iteration_details
+        observability = self.vllm_config.observability_config
+        if (
+            details is None
+            or not self.collect_stats
+            or not observability.enable_logging_iteration_details
+        ):
+            return
+        details.scheduled_at = time.monotonic()
+        # Only DPEngineCoreProc has a lockstep position; None otherwise.
+        details.current_wave = getattr(self, "current_wave", None)
+        details.step_counter = getattr(self, "step_counter", None)
 
     def _make_iteration_details_stats(
         self, iteration_details: SchedulerIterationDetails
@@ -716,8 +746,10 @@ class EngineCore:
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
+            self._iteration_prev_end = None  # idle: next pass timed from scheduling
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        self._stamp_iteration_schedule(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -797,6 +829,7 @@ class EngineCore:
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            self._stamp_iteration_schedule(scheduler_output)
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -844,6 +877,7 @@ class EngineCore:
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
+            self._iteration_prev_end = None  # idle: next pass timed from scheduling
             return None, False
 
         if self._wait_for_new_request(batch_queue):
@@ -2914,6 +2948,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 # Increment wave count and reset step counter.
                 self.current_wave += 1
                 self.step_counter = 0
+                self._iteration_prev_end = None  # idle: next pass timed from scheduling
             elif (
                 not was_running
                 and self.has_coordinator

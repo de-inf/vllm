@@ -211,6 +211,17 @@ class SchedulerIterationDetails:
     is_dummy: bool = False
     # Only with --enable-logging-iteration-details; None for dummy iterations.
     scheduled_workload: ScheduledWorkload | None = None
+    # Data parallel lockstep position of the iteration when it was scheduled
+    # (DPEngineCoreProc's current_wave and step_counter, as in SchedulerStats):
+    # identical on every DP rank for the same forward pass. None without data
+    # parallelism.
+    current_wave: int | None = None
+    step_counter: int | None = None
+    # Host wall time of the iteration (time.monotonic() interval): from the
+    # previous iteration's completion (or, after the engine was idle, from
+    # this iteration's scheduling) to its completion. Only for iterations
+    # EngineCore records; GPU-timed iterations have elapsed_ms instead.
+    wall_time_ms: float | None = None
 
 
 KV_FETCH_WAITING_TO_START = "waiting_to_start"
